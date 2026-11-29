@@ -24,7 +24,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item DoubaoPet.exe dist\DoubaoPet.exe
-          Copy-Item README.md LICENSE config.example.json dist\
+          Copy-Item -Path README.md,LICENSE,config.example.json -Destination dist\
           Compress-Archive -Path dist\* -DestinationPath dist\DoubaoTaskPet-v1.0.0.zip -Force
           Get-ChildItem dist | Format-Table Name, Length
 
