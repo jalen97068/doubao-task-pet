@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/assets/banner.svg" alt="豆包任务桌宠 — 头顶的问号，是还在跑的对话" width="100%">
+  <img src="docs/assets/banner.png" alt="豆包任务桌宠 — 头顶的问号，是还在跑的对话" width="100%">
 </div>
 
 <h1 align="center">豆包任务桌宠</h1>
