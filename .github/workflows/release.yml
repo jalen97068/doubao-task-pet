@@ -1,0 +1,41 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build exe (zero-dependency csc)
+        shell: cmd
+        run: build.cmd
+
+      - name: Package release
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item DoubaoPet.exe dist\DoubaoPet.exe
+          Copy-Item README.md LICENSE config.example.json dist\
+          Compress-Archive -Path dist\* -DestinationPath dist\DoubaoTaskPet-v1.0.0.zip -Force
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: 豆包任务桌宠 v1.0.0
+          body_path: RELEASE_NOTES.md
+          files: dist/DoubaoTaskPet-v1.0.0.zip
+          make_latest: true
+          overwrite_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

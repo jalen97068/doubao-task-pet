@@ -1,0 +1,20 @@
+# 运行期文件（不要提交）
+config.json
+events.log
+unread.txt
+seen_end.txt
+titles.txt
+
+# 编译产物
+*.exe
+dist/
+_tmp.exe
+diag.txt
+snapshot.png
+
+# 本地预览 / 临时截图
+docs/_*
+
+# 原始设计素材 / 中间稿
+assets/styles/
+风格选项/

@@ -1,0 +1,9 @@
+{
+  "port": 8765,
+  "scale": 0.9,
+  "topmost": true,
+  "follow": true,
+  "welcomeShown": true,
+  "events": false,
+  "autoAck": true
+}
