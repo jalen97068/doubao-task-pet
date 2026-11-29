@@ -19,6 +19,7 @@
 <p align="center">
   <a href="https://github.com/jalen97068/doubao-task-pet/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%20%E7%89%88-33C46A?style=for-the-badge&logo=windows&logoColor=white" alt="Download"></a>
   <a href="https://github.com/jalen97068/doubao-task-pet"><img src="https://img.shields.io/badge/Source-GitHub-181717?style=for-the-badge&logo=github&logoColor=white" alt="Source"></a>
+  <a href="https://jalen97068.github.io/doubao-task-pet/"><img src="https://img.shields.io/badge/Live%20Demo-%E5%9C%A8%E7%BA%BF%E9%A2%84%E8%A7%88-7C5CFF?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Live Demo"></a>
   <a href="https://github.com/jalen97068/doubao-task-pet/stargazers"><img src="https://img.shields.io/github/stars/jalen97068/doubao-task-pet?style=for-the-badge&color=F6E3B4" alt="Stars"></a>
 </p>
 
