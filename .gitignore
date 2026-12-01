@@ -4,6 +4,7 @@ events.log
 unread.txt
 seen_end.txt
 titles.txt
+donebase.txt
 
 # 编译产物
 *.exe

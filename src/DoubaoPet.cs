@@ -1114,6 +1114,11 @@ namespace DoubaoPet
         readonly Dictionary<string, double> _evtEndGuard = new Dictionary<string, double>();
         // 已经处理过/点掉过的结束事件水位：重启时不再把旧事件补成新的对勾
         readonly Dictionary<string, DateTime> _seenEnd = new Dictionary<string, DateTime>();
+        // 这个对话上一次「判定跑完」时的轨迹文件长度。
+        // 定时任务这种对话跑完后还会继续补写工具结果、报告落盘，末行不是正式回复，
+        // 光看「末行不是助手回复」会把它又当成在跑；有这条基线就只认真正的用户新消息。
+        readonly Dictionary<string, long> _doneBase = new Dictionary<string, long>();
+        readonly Dictionary<string, DateTime> _doneBaseAt = new Dictionary<string, DateTime>();
         // 会话 id -> 它可能用过的标题（豆包改名后旧标题也算别名）
         readonly Dictionary<string, List<string>> _convNames = new Dictionary<string, List<string>>();
         double _nextTitleAt = -1;
@@ -1232,6 +1237,7 @@ namespace DoubaoPet
             _fgWas = IsDoubaoForeground();
             LoadUnread();
             LoadSeenEnd();
+            LoadDoneBase();
             LoadConvNames();
             SetupTray();
 
@@ -1580,6 +1586,82 @@ namespace DoubaoPet
             return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "titles.txt");
         }
 
+        // ------------------------------------------------------------ 完成基线
+        // 格式：会话 id|文件长度|yyyy-MM-dd HH:mm:ss
+        static string DoneBasePath()
+        {
+            return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "donebase.txt");
+        }
+
+        void LoadDoneBase()
+        {
+            try
+            {
+                string p = DoneBasePath();
+                if (!File.Exists(p)) return;
+                string[] lines = File.ReadAllLines(p, Encoding.UTF8);
+                for (int i = 0; i < lines.Length && i < 120; i++)
+                {
+                    string ln = lines[i].Trim();
+                    if (ln.Length == 0 || ln[0] == '#') continue;
+                    string[] parts = ln.Split('|');
+                    if (parts.Length < 3) continue;
+                    string id = parts[0].Trim();
+                    long size;
+                    DateTime at;
+                    if (id.Length == 0) continue;
+                    if (!long.TryParse(parts[1].Trim(), out size)) continue;
+                    if (!DateTime.TryParseExact(parts[2].Trim(), "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out at)) continue;
+                    if ((DateTime.Now - at).TotalDays > 1.0) continue;
+                    _doneBase[id] = size;
+                    _doneBaseAt[id] = at;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        void SaveDoneBase()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                int n = 0;
+                foreach (KeyValuePair<string, long> kv in _doneBase)
+                {
+                    DateTime at;
+                    if (!_doneBaseAt.TryGetValue(kv.Key, out at)) at = DateTime.Now;
+                    if ((DateTime.Now - at).TotalDays > 1.0) continue;
+                    sb.Append(kv.Key).Append('|').Append(kv.Value).Append('|')
+                      .Append(at.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("\r\n");
+                    if (++n >= 120) break;
+                }
+                File.WriteAllText(DoneBasePath(), sb.ToString(), Encoding.UTF8);
+            }
+            catch
+            {
+            }
+        }
+
+        // 记下「这个对话在这一刻判成跑完，文件有这么长」。
+        // 之后文件再变长时，只有追加内容里出现用户消息才算新一轮。
+        void NoteDoneBase(string id)
+        {
+            if (string.IsNullOrEmpty(id) || id == PendingId) return;
+            long sz = SessionLen(id);
+            if (sz <= 0) return;
+            _doneBase[id] = sz;
+            _doneBaseAt[id] = DateTime.Now;
+            SaveDoneBase();
+        }
+
+        long DoneBaseOf(string id)
+        {
+            long v;
+            return _doneBase.TryGetValue(id, out v) ? v : 0;
+        }
+
         static bool GenericConvName(string name)
         {
             if (string.IsNullOrEmpty(name)) return true;
@@ -1817,6 +1899,7 @@ namespace DoubaoPet
                 }
                 Evt("DONE " + t.Id + " all=" + _tasks.Count);
                 SaveState();
+                NoteDoneBase(t.Id);
             }
         }
 
@@ -1868,6 +1951,8 @@ namespace DoubaoPet
                 {
                     if (_tasks[i].Id == id && _tasks[i].Done)
                     {
+                        // 收勾之前先记下当前文件长度：之后它再补写工具结果也不会被当成新一轮
+                        NoteDoneBase(id);
                         _seenEnd[id] = DateTime.Now;
                         _tasks.RemoveAt(i);
                         removed = true;
@@ -1881,6 +1966,7 @@ namespace DoubaoPet
                 {
                     if (_tasks[i].Done)
                     {
+                        NoteDoneBase(_tasks[i].Id);
                         _seenEnd[_tasks[i].Id] = DateTime.Now;
                         _tasks.RemoveAt(i);
                         removed = true;
@@ -2063,6 +2149,7 @@ namespace DoubaoPet
             if (root == null || !Directory.Exists(root)) return false;
 
             bool changed = false;
+            bool doneBaseDirty = false;
             DateTime now = DateTime.Now;
 
             // 目录结构扫描：根目录一有变化（新建/删除对话）立刻重建，否则每 3 秒兜底重建一次
@@ -2150,6 +2237,26 @@ namespace DoubaoPet
                     {
                         if (t == null)
                         {
+                            // 文件最后写入早于「这一轮结束事件」：就是收尾补写，不是新一轮。
+                            // 重启后也靠这条，不会把上一小时的定时任务又点亮成问号。
+                            DateTime lastEnd;
+                            if (_seenEnd.TryGetValue(sid, out lastEnd) && mt <= lastEnd.AddSeconds(2))
+                            {
+                                _sessState[sid] = "done";
+                                _sessSize[sid] = size;
+                                continue;
+                            }
+                            // 刚判过完成的对话（定时任务最常见）：末行是工具结果只是收尾补写，
+                            // 只有追加内容里出现用户的新消息才算真的又跑起来了。
+                            long db = DoneBaseOf(sid);
+                            if (db > 0 && (size <= db + 8 || !HasUserRoleSince(newest, db)))
+                            {
+                                if (size > db) { _doneBase[sid] = size; _doneBaseAt[sid] = DateTime.Now; doneBaseDirty = true; }
+                                st = "done";
+                                _sessState[sid] = "done";
+                                _sessSize[sid] = size;
+                                continue;
+                            }
                             MarkRunning(sid, null);
                             t = FindTask(sid);
                             Evt("TRACK " + sid + " size=" + size);
@@ -2264,10 +2371,26 @@ namespace DoubaoPet
                 _pendingSince = -1.0;
             }
 
+            // 会话轨迹一小时以上没动过、又没有结束事件的问号：肯定不在跑了，撤掉。
+            // （豆包被关掉、任务被中断时不会有结束事件，不然这个问号会一直挂着。）
+            for (int i = _tasks.Count - 1; i >= 0; i--)
+            {
+                TaskItem idle = _tasks[i];
+                if (idle.Done || idle.EvtBound || idle.Id == PendingId) continue;
+                if (idle.BindMt == DateTime.MinValue) continue;
+                if ((now - idle.BindMt).TotalSeconds > 3600.0)
+                {
+                    Evt("STALE_IDLE " + idle.Id);
+                    _tasks.RemoveAt(i);
+                    changed = true;
+                }
+            }
+
             // 不再按「切回豆包」统一清空：那样会把没打开过的对话的 ✓ 一起抹掉。
             // 现在 ✓ 只在用户点它（或接口 ack）时消失。
             _fgWas = IsDoubaoForeground();
 
+            if (doneBaseDirty) SaveDoneBase();
             return changed;
         }
 
@@ -2550,6 +2673,7 @@ namespace DoubaoPet
                 if (ct != null && !ct.Done)
                 {
                     RemoveTask(key, true);
+                    NoteDoneBase(conv);
                     Evt("EVT_CANCEL " + key + " (" + conv + ")");
                     changed = true;
                 }
