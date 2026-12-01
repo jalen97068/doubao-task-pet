@@ -1584,6 +1584,7 @@ namespace DoubaoPet
         {
             if (string.IsNullOrEmpty(name)) return true;
             string n = name.Trim();
+            if (n == "true" || n == "false") return true;   // 早期版本把 is_default_name 当成名字抓进来了
             return n == "新对话" || n == "豆包" || n == "豆包办公" || n == "豆包工作"
                 || n == "豆包桌面宠物" || n == "温柔桃子（升级版）" || n.Length < 2;
         }
@@ -1658,8 +1659,9 @@ namespace DoubaoPet
             if (!mi.Success) return;
             string id = mi.Groups[1].Value;
 
-            Match mn = Regex.Match(line, "name\\\\?\"?\\s*:\\s*\\\\?\"([^\"\\\\]{1,80})");
-            if (!mn.Success) mn = Regex.Match(line, "\"name\"\\s*:\\s*\"([^\"]{1,80})\"");
+            // name 前面必须有 , 或 { 当边界，否则 is_default_name 里的 name 也会被当成标题（会抓到 "true"）
+            Match mn = Regex.Match(line, "[,{]\\s*\\\\?\"name\\\\?\"\\s*:\\s*\\\\?\"([^\"\\\\]{1,80})");
+            if (!mn.Success) mn = Regex.Match(line, "[,{]\\s*\"name\"\\s*:\\s*\"([^\"]{1,80})\"");
             if (!mn.Success) return;
             AddConvName(id, mn.Groups[1].Value);
         }
@@ -2330,6 +2332,19 @@ namespace DoubaoPet
                 _evtOff[p] = off;
                 changed = changed || ch;
             }
+
+            // 事件点亮的问号一直等不到结束（豆包被关掉、日志被清掉）：留一小时就撤掉，
+            // 不能让一个问号永远挂在头顶。
+            for (int i = _tasks.Count - 1; i >= 0; i--)
+            {
+                TaskItem t = _tasks[i];
+                if (t.EvtBound && !t.Done && t.EvtStartAt > 0 && _now - t.EvtStartAt > 3600.0)
+                {
+                    Evt("EVT_STALE " + t.Id);
+                    _tasks.RemoveAt(i);
+                    changed = true;
+                }
+            }
             _evtBoot = false;
             return changed;
         }
@@ -2406,8 +2421,25 @@ namespace DoubaoPet
         {
             bool start = line.IndexOf("\"eventName\":\"on_message_session_start\"", StringComparison.Ordinal) >= 0;
             bool end = line.IndexOf("\"eventName\":\"on_message_session_end\"", StringComparison.Ordinal) >= 0;
+
+            // 用户点开某个对话（initChatView）：不该要他一直供着那个 ✓，
+            // 打开就算看过，直接收掉。普通问答的标题对不上也能靠这条兜底。
+            if (!start && !end
+                && line.IndexOf("\"eventName\":\"load_conversation_info\"", StringComparison.Ordinal) >= 0
+                && line.IndexOf("\"scene\":\"initChatView\"", StringComparison.Ordinal) >= 0)
+            {
+                string oc = JStr(line, "conversation_id");
+                TaskItem ot = FindTask(oc);
+                if (!_evtBoot && ot != null && ot.Done)
+                {
+                    AckTask(oc);
+                    Evt("EVT_OPEN_ACK " + oc);
+                    return true;
+                }
+                return false;
+            }
+
             if (!start && !end) return false;
-            if (endOnly && start) return false;
             if (!EventTimeRecent(line)) return false;
 
             string conv = JStr(line, "conversation_id");
@@ -2416,6 +2448,15 @@ namespace DoubaoPet
 
             bool changed = false;
             DateTime evtTime = EventLineTime(line);
+
+            // 只读结束事件模式：本地有会话目录的对话由轨迹文件点亮问号，事件里的 start 不抢跑。
+            // 但普通问答、跑在云电脑上的办公任务本地根本没有会话目录，
+            // 除了事件没有别的办法看见它，这类必须放行 start，否则桌宠对它们完全没反应。
+            if (endOnly && start && HasSessionDir(conv)) return false;
+            // 刚启动时补历史：start 超过 2 分钟就不再点亮，免得给早跑完的对话留一个死问号
+            if (endOnly && start && _evtBoot
+                && (evtTime == DateTime.MinValue || (DateTime.Now - evtTime).TotalSeconds > 120.0)) return false;
+
             // 启动时只补最近完成的对勾：完整事件模式 2 分钟，只读结束事件 5 分钟
             double bootWin = endOnly ? 300.0 : 120.0;
             if (_evtBoot && evtTime != DateTime.MinValue && (DateTime.Now - evtTime).TotalSeconds > bootWin) return false;
@@ -2474,9 +2515,13 @@ namespace DoubaoPet
             string key = conv;
             if (_evtAlias.ContainsKey(conv)) key = _evtAlias[conv];
 
-            // 只读结束事件时，不认领任何「没有会话目录」的 UI 事件 id，
-            // 否则同一个对话会多出一个对勾（普通问答没有会话目录，也跟不到）。
-            if (endOnly && FindTask(key) == null && FindTask(conv) == null && !HasSessionDir(conv)) return false;
+            // 没有会话目录、也没看到这一轮的 start（事件被漏读、或普通问答根本没 start）：
+            // 运行中允许补一个 ✓（用户刚问完就该看到对勾），
+            // 但刚启动时只补 2 分钟内结束的，避免重启后凭空冒出一堆旧对勾。
+            if (endOnly && FindTask(key) == null && FindTask(conv) == null && !HasSessionDir(conv))
+            {
+                if (_evtBoot && (evtTime == DateTime.MinValue || (DateTime.Now - evtTime).TotalSeconds > 120.0)) return false;
+            }
 
             // 同一轮会成对发 r=0 / r=1 两条结束事件：只处理一次，
             // 也避免对勾被自动收掉后又被第二条结束事件补回来
@@ -2550,9 +2595,8 @@ namespace DoubaoPet
             {
                 if (endOnly)
                 {
-                    // 有会话目录、但当时桌宠还没登记这个对话（例如程序刚启动）：
-                    // 直接补一个未读对勾，doneSize 记成当前文件长度，后续工具写入不会再翻回问号。
-                    if (!HasSessionDir(conv)) return changed;
+                    // 桌宠没登记过这个对话（程序刚启动、或普通问答/云电脑任务没有会话目录）：
+                    // 直接补一个未读对勾，之后靠「点开对话」或手点来收。
                     MarkDone(conv, null);
                     TaskItem nt = FindTask(conv);
                     if (nt != null)
@@ -2560,6 +2604,7 @@ namespace DoubaoPet
                         long sz = SessionLen(conv);
                         nt.DoneSize = sz > 0 ? sz : long.MaxValue;
                         nt.EvtStartAt = 0;
+                        nt.EvtBound = true;
                     }
                     Evt("EVT_END_NEW " + conv);
                     _sessState[conv] = "done";
