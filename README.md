@@ -72,7 +72,7 @@
 
 ## 快速开始
 
-1. 打开 [Releases](https://github.com/jalen97068/doubao-task-pet/releases/latest)，下载 `DoubaoTaskPet-v1.0.1.zip`。
+1. 打开 [Releases](https://github.com/jalen97068/doubao-task-pet/releases/latest)，下载 `DoubaoTaskPet-v1.0.2.zip`。
 2. 解压，双击 `DoubaoPet.exe`。
 3. 第一次运行会出现在主屏右下角；拖动摆到你喜欢的位置。
 

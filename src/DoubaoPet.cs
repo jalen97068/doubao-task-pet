@@ -2371,8 +2371,8 @@ namespace DoubaoPet
                 _pendingSince = -1.0;
             }
 
-            // 会话轨迹一小时以上没动过、又没有结束事件的问号：肯定不在跑了，撤掉。
-            // （豆包被关掉、任务被中断时不会有结束事件，不然这个问号会一直挂着。）
+            // 会话轨迹一小时没动过、又没有结束事件的问号：多半是那一轮被中断、结束事件丢了，
+            // 一直挂着会让人以为还在跑，撤掉。（下载、长任务之间可能隔很久才写一次，别设太短）
             for (int i = _tasks.Count - 1; i >= 0; i--)
             {
                 TaskItem idle = _tasks[i];
@@ -2693,8 +2693,33 @@ namespace DoubaoPet
 
             TaskItem t = FindTask(key);
             if (t == null && key != conv) t = FindTask(conv);
+            // 有些 start 事件不带 conversation_id，只能先用 chat_session_id 命名一个临时占位；
+            // 结束事件带着同一个 chat_session_id 回来，就把它认领过来改成真会话 id，
+            // 否则同一个对话会同时顶着一个问号和一个对勾（多出来的那个问号就是这么来的）。
+            if (t == null && cs.Length > 0) t = FindTask(cs);
             if (t != null)
             {
+                if (!t.Done && t.Id != conv && FindTask(conv) == null)
+                {
+                    string oldId = t.Id;
+                    _tasks.Remove(t);
+                    _evtAlias[oldId] = conv;
+                    t.Id = conv;
+                    _tasks.Add(t);
+                    Evt("EVT_END_FOLD " + oldId + " -> " + conv);
+                    changed = true;
+                }
+                // 顺手清掉同一轮遗留的 chat_session_id 影子任务
+                if (cs.Length > 0 && cs != t.Id && cs != conv)
+                {
+                    TaskItem sh = FindTask(cs);
+                    if (sh != null && !sh.Done)
+                    {
+                        RemoveTask(cs, true);
+                        Evt("EVT_SHADOW_DROP " + cs);
+                        changed = true;
+                    }
+                }
                 if (!t.Done)
                 {
                     MarkDone(t.Id, null);
