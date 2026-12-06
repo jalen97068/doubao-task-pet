@@ -192,6 +192,9 @@ namespace DoubaoPet
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder name, int maxCount);
+
         [DllImport("user32.dll")]
         public static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
 
@@ -4116,13 +4119,15 @@ namespace DoubaoPet
             }
         }
 
-        // 头顶标记区域被别的置顶窗口遮住了多少（0~1）。按网格采样，够用且很便宜。
-        double OcclusionRatio()
+        // 头顶是否被别的置顶窗口大面积压住。
+        // 开始菜单、任务栏、全屏应用这类是用户主动叫出来的，不跟它们抢，
+        // 否则桌宠会飘在开始菜单/全屏视频上面，反而更讨厌。
+        bool ShouldRaise()
         {
             Rectangle pet;
             try { pet = Bounds; }
-            catch { return 0; }
-            if (pet.Width <= 0 || pet.Height <= 0) return 0;
+            catch { return false; }
+            if (pet.Width <= 0 || pet.Height <= 0) return false;
 
             List<Rectangle> above = new List<Rectangle>();
             IntPtr h = Native.GetWindow(Handle, Native.GW_HWNDPREV);
@@ -4139,12 +4144,19 @@ namespace DoubaoPet
                     if (Native.GetWindowRect(h, out rc))
                     {
                         Rectangle r = Rectangle.FromLTRB(rc.Left, rc.Top, rc.Right, rc.Bottom);
-                        if (r.Width > 0 && r.Height > 0) above.Add(r);
+                        if (r.Width > 0 && r.Height > 0 && r.IntersectsWith(pet))
+                        {
+                            if (IsShellWindow(h)) return false;
+                            Rectangle mon = Screen.FromRectangle(r).Bounds;
+                            // 铺满整个显示器的窗口 = 全屏应用/视频，不抢
+                            if (r.Width >= mon.Width * 0.95 && r.Height >= mon.Height * 0.95) return false;
+                            above.Add(r);
+                        }
                     }
                 }
                 h = Native.GetWindow(h, Native.GW_HWNDPREV);
             }
-            if (above.Count == 0) return 0;
+            if (above.Count == 0) return false;
 
             const int cols = 7;
             const int rows = 9;
@@ -4161,7 +4173,29 @@ namespace DoubaoPet
                     }
                 }
             }
-            return (double)hit / (cols * rows);
+            return (double)hit / (cols * rows) >= 0.5;
+        }
+
+        static bool IsShellWindow(IntPtr h)
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder(256);
+                Native.GetClassName(h, sb, 256);
+                string c = sb.ToString();
+                return c == "Windows.UI.Core.CoreWindow"
+                    || c == "XamlExplorerHostIslandWindow"
+                    || c == "MultitaskingViewFrame"
+                    || c == "TaskSwitcherWnd"
+                    || c == "Shell_TrayWnd"
+                    || c == "Shell_SecondaryTrayWnd"
+                    || c == "Progman"
+                    || c == "WorkerW";
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         void TopWatchTick(object sender, EventArgs e)
@@ -4184,12 +4218,11 @@ namespace DoubaoPet
                 }
 
                 if ((DateTime.Now - _lastRaise).TotalSeconds < 20) return;
-                double ratio = OcclusionRatio();
-                if (ratio >= 0.5)
+                if (ShouldRaise())
                 {
                     RaiseTopmost();
                     _lastRaise = DateTime.Now;
-                    Evt("TOPMOST_RAISE " + (int)Math.Round(ratio * 100) + "%");
+                    Evt("TOPMOST_RAISE");
                 }
             }
             catch
