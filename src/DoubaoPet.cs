@@ -168,6 +168,30 @@ namespace DoubaoPet
         [DllImport("user32.dll")]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+        public const int GWL_EXSTYLE = -20;
+        public const uint GW_HWNDPREV = 3;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
         [DllImport("user32.dll")]
         public static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
 
@@ -1233,6 +1257,11 @@ namespace DoubaoPet
             _timer.Tick += new EventHandler(OnTick);
             _timer.Start();
 
+            _topWatch = new System.Windows.Forms.Timer();
+            _topWatch.Interval = 2000;
+            _topWatch.Tick += new EventHandler(TopWatchTick);
+            _topWatch.Start();
+
             LoadSprites();
             _fgWas = IsDoubaoForeground();
             LoadUnread();
@@ -1282,6 +1311,13 @@ namespace DoubaoPet
         }
 
         System.Windows.Forms.Timer _timer;
+
+        // 置顶看门狗：Windows 里置顶只是一次性的「插队请求」，别的程序后来者插队、
+        // 全屏应用进出、远程桌面/锁屏切换都可能把它挤下去；这里每 2 秒核对一次，
+        // 丢了就补回来（TOPMOST_FIX），被大窗口压住超过一半就重新插到队首（TOPMOST_RAISE）。
+        System.Windows.Forms.Timer _topWatch;
+        DateTime _lastRaise = DateTime.MinValue;
+        DateTime _lastSelfFix = DateTime.MinValue;
 
         // --debug 启动时才写 diag.txt、才开放 /snapshot 调试端点
         internal static bool DebugMode = false;
@@ -3768,6 +3804,8 @@ namespace DoubaoPet
                     _cfg.Y = ny;
                     _cfg.Save();
                 }
+                // 改分辨率往往伴随 DWM 重排，顺手把置顶重新插一次
+                RaiseTopmost();
             }
             if (m.Msg == Native.WM_NCHITTEST)
             {
@@ -3868,6 +3906,8 @@ namespace DoubaoPet
                     _cfg.X = Left;
                     _cfg.Y = Top;
                     _cfg.Save();
+                    // 拖完顺手插回置顶队首：有些程序会在拖拽期间把自己插到最上面
+                    RaiseTopmost();
                 }
                 _dragCandidate = false;
                 _dragging = false;
@@ -4058,8 +4098,103 @@ namespace DoubaoPet
             catch
             {
             }
+            _lastRaise = DateTime.MinValue;
             if (_miTopMost != null) _miTopMost.Checked = on;
             if (save) _cfg.Save();
+        }
+
+        // 只把窗口重新插到置顶队列的最前面，不动位置、不抢焦点
+        void RaiseTopmost()
+        {
+            try
+            {
+                Native.SetWindowPos(Handle, (IntPtr)Native.HWND_TOPMOST,
+                    0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            }
+            catch
+            {
+            }
+        }
+
+        // 头顶标记区域被别的置顶窗口遮住了多少（0~1）。按网格采样，够用且很便宜。
+        double OcclusionRatio()
+        {
+            Rectangle pet;
+            try { pet = Bounds; }
+            catch { return 0; }
+            if (pet.Width <= 0 || pet.Height <= 0) return 0;
+
+            List<Rectangle> above = new List<Rectangle>();
+            IntPtr h = Native.GetWindow(Handle, Native.GW_HWNDPREV);
+            int guard = 0;
+            while (h != IntPtr.Zero && guard < 16)
+            {
+                guard++;
+                if (Native.IsWindowVisible(h))
+                {
+                    int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                    // 置顶窗口都是连在一起的；遇到第一个非置顶窗口，后面就不可能盖住我们了
+                    if ((ex & Native.WS_EX_TOPMOST) == 0) break;
+                    Native.RECT rc;
+                    if (Native.GetWindowRect(h, out rc))
+                    {
+                        Rectangle r = Rectangle.FromLTRB(rc.Left, rc.Top, rc.Right, rc.Bottom);
+                        if (r.Width > 0 && r.Height > 0) above.Add(r);
+                    }
+                }
+                h = Native.GetWindow(h, Native.GW_HWNDPREV);
+            }
+            if (above.Count == 0) return 0;
+
+            const int cols = 7;
+            const int rows = 9;
+            int hit = 0;
+            for (int i = 0; i < cols; i++)
+            {
+                int px = pet.Left + (int)((i + 0.5) * pet.Width / cols);
+                for (int j = 0; j < rows; j++)
+                {
+                    int py = pet.Top + (int)((j + 0.5) * pet.Height / rows);
+                    for (int k = 0; k < above.Count; k++)
+                    {
+                        if (above[k].Contains(px, py)) { hit++; break; }
+                    }
+                }
+            }
+            return (double)hit / (cols * rows);
+        }
+
+        void TopWatchTick(object sender, EventArgs e)
+        {
+            try
+            {
+                if (_cfg == null || !_cfg.TopMost) return;
+                if (!IsHandleCreated || !Visible) return;
+
+                int ex = Native.GetWindowLong(Handle, Native.GWL_EXSTYLE);
+                if ((ex & Native.WS_EX_TOPMOST) == 0)
+                {
+                    RaiseTopmost();
+                    if ((DateTime.Now - _lastSelfFix).TotalSeconds > 5)
+                    {
+                        _lastSelfFix = DateTime.Now;
+                        Evt("TOPMOST_FIX");
+                    }
+                    return;
+                }
+
+                if ((DateTime.Now - _lastRaise).TotalSeconds < 20) return;
+                double ratio = OcclusionRatio();
+                if (ratio >= 0.5)
+                {
+                    RaiseTopmost();
+                    _lastRaise = DateTime.Now;
+                    Evt("TOPMOST_RAISE " + (int)Math.Round(ratio * 100) + "%");
+                }
+            }
+            catch
+            {
+            }
         }
 
         // ------------------------------------------------------------ 菜单
@@ -4318,6 +4453,8 @@ namespace DoubaoPet
             {
             }
             try { if (_timer != null) _timer.Stop(); }
+            catch { }
+            try { if (_topWatch != null) _topWatch.Stop(); }
             catch { }
             try { if (_server != null) _server.Stop(); }
             catch { }
