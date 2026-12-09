@@ -1146,6 +1146,11 @@ namespace DoubaoPet
         // 光看「末行不是助手回复」会把它又当成在跑；有这条基线就只认真正的用户新消息。
         readonly Dictionary<string, long> _doneBase = new Dictionary<string, long>();
         readonly Dictionary<string, DateTime> _doneBaseAt = new Dictionary<string, DateTime>();
+        // 判过完成之后，文件继续变长时到底是在「补写旧内容」还是「真的还在跑」：
+        // 真跑着的这一轮会不断冒出新的 assistant + tool_calls，收尾补写只会追加 tool 结果。
+        // 这里记住已经扫到哪个字节，避免每次把几十 MB 的轨迹重读一遍。
+        readonly Dictionary<string, long> _scanFrom = new Dictionary<string, long>();
+        readonly Dictionary<string, bool> _scanHit = new Dictionary<string, bool>();
         // 会话 id -> 它可能用过的标题（豆包改名后旧标题也算别名）
         readonly Dictionary<string, List<string>> _convNames = new Dictionary<string, List<string>>();
         double _nextTitleAt = -1;
@@ -1692,6 +1697,8 @@ namespace DoubaoPet
             if (sz <= 0) return;
             _doneBase[id] = sz;
             _doneBaseAt[id] = DateTime.Now;
+            _scanFrom.Remove(id);
+            _scanHit.Remove(id);
             SaveDoneBase();
         }
 
@@ -2110,6 +2117,47 @@ namespace DoubaoPet
             }
         }
 
+        // 判过完成之后新增的内容里，是否冒出了新的「助手工具调用」。
+        // 有 = 这一轮真的还在跑（一次次调工具），不是跑完后的结果补写。
+        // 只扫上次扫过之后新增的字节；只在判完成/复活时清零。
+        bool GrowthHasToolCalls(string sid, string path, long fromSize)
+        {
+            bool cached;
+            if (_scanHit.TryGetValue(sid, out cached) && cached) return true;
+            try
+            {
+                long start = fromSize;
+                long known;
+                if (_scanFrom.TryGetValue(sid, out known) && known > start) start = known;
+                FileInfo fi = new FileInfo(path);
+                long end = fi.Length;
+                if (end <= start + 8) return false;
+                const long maxChunk = 2 * 1024 * 1024;
+                if (end - start > maxChunk) start = end - maxChunk;
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    fs.Seek(start, SeekOrigin.Begin);
+                    int avail = (int)(end - start);
+                    byte[] buf = new byte[avail];
+                    int read = 0;
+                    while (read < avail)
+                    {
+                        int r = fs.Read(buf, read, avail - read);
+                        if (r <= 0) break;
+                        read += r;
+                    }
+                    string s = Encoding.UTF8.GetString(buf, 0, read);
+                    if (s.IndexOf("\"tool_calls\"", StringComparison.Ordinal) >= 0) _scanHit[sid] = true;
+                }
+                _scanFrom[sid] = end;
+                return _scanHit.TryGetValue(sid, out cached) && cached;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         static bool HasSessionDir(string sid)
         {
             if (string.IsNullOrEmpty(sid)) return false;
@@ -2249,13 +2297,19 @@ namespace DoubaoPet
                 {
                     if (t.DoneSize < long.MaxValue && size > t.DoneSize + 8)
                     {
-                        if (HasUserRoleSince(newest, t.DoneSize))
+                        bool newUser = HasUserRoleSince(newest, t.DoneSize);
+                        if (newUser || GrowthHasToolCalls(sid, newest, t.DoneSize))
                         {
                             t.Done = false;
                             t.BindSize = size;
                             t.BindMt = mt;
                             t.PopAt = _now;
-                            Evt("REVIVE " + sid + " user=1 size=" + size + " doneSize=" + t.DoneSize);
+                            _doneBase.Remove(sid);
+                            _doneBaseAt.Remove(sid);
+                            _scanFrom.Remove(sid);
+                            _scanHit.Remove(sid);
+                            doneBaseDirty = true;
+                            Evt("REVIVE " + sid + " user=" + (newUser ? "1" : "0") + " call=" + (newUser ? "0" : "1") + " size=" + size + " doneSize=" + t.DoneSize);
                             SaveState();
                             st = "run";
                             _sessState[sid] = "run";
@@ -2286,15 +2340,34 @@ namespace DoubaoPet
                                 continue;
                             }
                             // 刚判过完成的对话（定时任务最常见）：末行是工具结果只是收尾补写，
-                            // 只有追加内容里出现用户的新消息才算真的又跑起来了。
+                            // 只有追加内容里出现用户的新消息、或冒出新的助手工具调用，才算真的又跑起来了。
                             long db = DoneBaseOf(sid);
-                            if (db > 0 && (size <= db + 8 || !HasUserRoleSince(newest, db)))
+                            if (db > 0 && size <= db + 8)
                             {
-                                if (size > db) { _doneBase[sid] = size; _doneBaseAt[sid] = DateTime.Now; doneBaseDirty = true; }
                                 st = "done";
                                 _sessState[sid] = "done";
                                 _sessSize[sid] = size;
                                 continue;
+                            }
+                            if (db > 0 && !HasUserRoleSince(newest, db) && !GrowthHasToolCalls(sid, newest, db))
+                            {
+                                _doneBase[sid] = size;
+                                _doneBaseAt[sid] = DateTime.Now;
+                                doneBaseDirty = true;
+                                st = "done";
+                                _sessState[sid] = "done";
+                                _sessSize[sid] = size;
+                                continue;
+                            }
+                            if (db > 0)
+                            {
+                                // 真的还在跑：把「已完成」的基线和扫描位都清掉，重新当运行中
+                                _doneBase.Remove(sid);
+                                _doneBaseAt.Remove(sid);
+                                _scanFrom.Remove(sid);
+                                _scanHit.Remove(sid);
+                                doneBaseDirty = true;
+                                Evt("REVIVE_CALL " + sid + " size=" + size);
                             }
                             MarkRunning(sid, null);
                             t = FindTask(sid);
@@ -2317,7 +2390,9 @@ namespace DoubaoPet
                     {
                         // 只有「末行正式回复」且「文件比绑定时更长」才承认这一轮结束。
                         // 豆包准备期会把旧内容重写一遍，此时末行可能还是旧的正式回复。
-                        if (size > t.BindSize + 4 && mt > t.BindMt)
+                        // 再看 6 秒静默：这一轮里偶尔会冒出一条「像正式回复」的中间消息，
+                        // 紧接着又继续调工具；不给它冷静 6 秒，头顶的绿勾会一闪一闪。
+                        if (size > t.BindSize + 4 && mt > t.BindMt && age >= 6.0)
                         {
                             MarkDone(sid, null);
                             t.DoneSize = size;
