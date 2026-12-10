@@ -168,6 +168,21 @@ namespace DoubaoPet
         [DllImport("user32.dll")]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+        public const int EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+
+        public delegate void WinEventDelegate(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmod,
+            WinEventDelegate proc, uint idProcess, uint idThread, uint flags);
+
+        [DllImport("user32.dll")]
+        public static extern bool UnhookWinEvent(IntPtr hook);
+
+        public const int GWL_STYLE = -16;
+
         public const int GWL_EXSTYLE = -20;
         public const uint GW_HWNDPREV = 3;
 
@@ -1124,6 +1139,10 @@ namespace DoubaoPet
         IntPtr _mouseHook = IntPtr.Zero;
         Native.LowLevelMouseProc _mouseProc;
 
+        // 前台窗口一变就立刻核对置顶（比 2 秒轮询快，用户从任务栏切回窗口时看不出被挡）
+        IntPtr _fgHook = IntPtr.Zero;
+        Native.WinEventDelegate _fgProc;
+
         // 键盘钩子：只用来在「豆包前台、打了字又按回车发送」的瞬间先亮一个问号。
         // 豆包在真正落盘前有十几秒的准备期，靠文件只能等，靠这个可以立刻响应。
         IntPtr _kbHook = IntPtr.Zero;
@@ -1269,6 +1288,8 @@ namespace DoubaoPet
             _topWatch.Interval = 2000;
             _topWatch.Tick += new EventHandler(TopWatchTick);
             _topWatch.Start();
+
+            InstallForegroundWatch();
 
             LoadSprites();
             _fgWas = IsDoubaoForeground();
@@ -4194,6 +4215,39 @@ namespace DoubaoPet
             }
         }
 
+        // 样式位说自己是置顶，不代表真的坐在置顶那一层。
+        // 从最小化恢复窗口、任务栏重排这类操作之后，Windows 会把我们挪到普通层，
+        // 但 WS_EX_TOPMOST 还留着 —— 这时候任何普通窗口都能盖住桌宠。
+        // 判断方法：往上看，只要桌宠上面出现了「可见的普通窗口」，就说明它已经掉出置顶层。
+        bool OutOfTopmostBand(out string who)
+        {
+            who = "";
+            IntPtr h = Native.GetWindow(Handle, Native.GW_HWNDPREV);
+            int guard = 0;
+            while (h != IntPtr.Zero && guard < 12)
+            {
+                guard++;
+                if (Native.IsWindowVisible(h))
+                {
+                    Native.RECT rc;
+                    bool hasArea = Native.GetWindowRect(h, out rc) && rc.Right > rc.Left && rc.Bottom > rc.Top;
+                    if (hasArea)
+                    {
+                        int ex = Native.GetWindowLong(h, Native.GWL_EXSTYLE);
+                        if ((ex & Native.WS_EX_TOPMOST) == 0)
+                        {
+                            StringBuilder sb = new StringBuilder(96);
+                            Native.GetClassName(h, sb, 96);
+                            who = sb.ToString() + " " + (rc.Right - rc.Left) + "x" + (rc.Bottom - rc.Top);
+                            return true;
+                        }
+                    }
+                }
+                h = Native.GetWindow(h, Native.GW_HWNDPREV);
+            }
+            return false;
+        }
+
         // 头顶是否被别的置顶窗口大面积压住。
         // 开始菜单、任务栏、全屏应用这类是用户主动叫出来的，不跟它们抢，
         // 否则桌宠会飘在开始菜单/全屏视频上面，反而更讨厌。
@@ -4273,6 +4327,73 @@ namespace DoubaoPet
             }
         }
 
+        // 真正的全屏应用/全屏视频：铺满整个显示器且没有标题栏。
+        // 这种用户是主动切进去看的，不去抢；普通最大化窗口有标题栏，照抢。
+        static bool IsFullScreenWindow(IntPtr h)
+        {
+            try
+            {
+                Native.RECT rc;
+                if (!Native.GetWindowRect(h, out rc)) return false;
+                Rectangle r = Rectangle.FromLTRB(rc.Left, rc.Top, rc.Right, rc.Bottom);
+                Rectangle mon = Screen.FromHandle(h).Bounds;
+                if (r.Width < mon.Width * 0.95 || r.Height < mon.Height * 0.95) return false;
+                int style = Native.GetWindowLong(h, Native.GWL_STYLE);
+                return (style & 0x00C00000) == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        void InstallForegroundWatch()
+        {
+            try
+            {
+                if (_fgHook != IntPtr.Zero) return;
+                _fgProc = new Native.WinEventDelegate(OnForegroundChanged);
+                _fgHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
+                    IntPtr.Zero, _fgProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+            }
+            catch
+            {
+                _fgHook = IntPtr.Zero;
+            }
+        }
+
+        // 用户点任务栏把窗口叫到前面时，Windows 会顺手把我们的置顶窗口排到它后面
+        // （WS_EX_TOPMOST 位还留着），光靠 2 秒轮询会有一段可见的遮挡，这里当场补回去。
+        void OnForegroundChanged(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+        {
+            try
+            {
+                if (_cfg == null || !_cfg.TopMost) return;
+                if (!IsHandleCreated || !Visible) return;
+                if (hwnd != IntPtr.Zero)
+                {
+                    if (IsShellWindow(hwnd)) return;
+                    if (IsFullScreenWindow(hwnd)) return;
+                }
+
+                int ex = Native.GetWindowLong(Handle, Native.GWL_EXSTYLE);
+                bool bitLost = (ex & Native.WS_EX_TOPMOST) == 0;
+                string who;
+                bool bandLost = OutOfTopmostBand(out who);
+                if (!bitLost && !bandLost) return;
+
+                RaiseTopmost();
+                if ((DateTime.Now - _lastSelfFix).TotalSeconds > 5)
+                {
+                    _lastSelfFix = DateTime.Now;
+                    Evt("TOPMOST_FG " + (bitLost ? "bit" : who));
+                }
+            }
+            catch
+            {
+            }
+        }
+
         void TopWatchTick(object sender, EventArgs e)
         {
             try
@@ -4288,6 +4409,21 @@ namespace DoubaoPet
                     {
                         _lastSelfFix = DateTime.Now;
                         Evt("TOPMOST_FIX");
+                    }
+                    return;
+                }
+
+                // 样式位还在、但其实已经被排到普通窗口后面（从任务栏恢复窗口后最常见）
+                string who;
+                if (OutOfTopmostBand(out who))
+                {
+                    IntPtr fg = Native.GetForegroundWindow();
+                    if (fg != IntPtr.Zero && IsFullScreenWindow(fg)) return;
+                    RaiseTopmost();
+                    if ((DateTime.Now - _lastSelfFix).TotalSeconds > 5)
+                    {
+                        _lastSelfFix = DateTime.Now;
+                        Evt("TOPMOST_BAND " + who);
                     }
                     return;
                 }
@@ -4570,6 +4706,12 @@ namespace DoubaoPet
             {
                 if (_mouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_mouseHook);
                 _mouseHook = IntPtr.Zero;
+            }
+            catch { }
+            try
+            {
+                if (_fgHook != IntPtr.Zero) Native.UnhookWinEvent(_fgHook);
+                _fgHook = IntPtr.Zero;
             }
             catch { }
             try
