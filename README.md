@@ -73,7 +73,7 @@
 
 ## 快速开始
 
-1. 打开 [Releases](https://github.com/jalen97068/doubao-task-pet/releases/latest)，下载 `DoubaoTaskPet-v1.0.6.zip`。
+1. 打开 [Releases](https://github.com/jalen97068/doubao-task-pet/releases/latest)，下载 `DoubaoTaskPet-v1.0.7.zip`。
 2. 解压，双击 `DoubaoPet.exe`。
 3. 第一次运行会出现在主屏右下角；拖动摆到你喜欢的位置。
 
@@ -94,7 +94,9 @@
 
 1. 会话轨迹决定什么时候亮 `?`；
 2. 结束事件决定什么时候从 `?` 变 `✓`；
-3. **普通问答、跑在云电脑上的任务**本地没有会话轨迹，直接由 `on_message_session_start` / `on_message_session_end` 驱动 `?` → `✓`，所以主窗口聊天也有反应；
+3. **普通问答、跑在云电脑上的任务**本地没有会动的会话轨迹，直接由 `on_message_session_start` / `on_message_session_end` 驱动 `?` → `✓`，所以主窗口聊天也有反应；
+   - 云电脑任务（`computer_type:"cloud"`）与前端重连的任务流（`chat_session_scene:"resume_task"`）**一律以事件为准**：哪怕这个对话早年在本地跑过、留着一个旧目录（目录永远不会再更新），start 也照收，不会把它的问号丢掉；
+   - 重启桌宠时，启动第一次巡检会扫一遍当日最新日志：某个对话最后一次事件是云任务的 start、之后没有 end，就把 `?` 补回来（日志 `EVT_START_BOOT`，4 小时以前的 start 不补）；
 4. 只有轨迹里**追加了新的用户消息**，才把 `✓` 翻回 `?`。定时任务跑完后的工具结果、报告落盘只是补写，不算新一轮——桌宠会记下每个对话判完成时的文件长度（`donebase.txt`），只认比它更新的用户消息。
 5. 长任务跑完一条正式回复后常会自己继续调工具（几十步）。如果追加内容里出现**新的助手工具调用**，说明这一轮还在跑，会立刻重新点亮 `?`；只追加 `role:"tool"` 的结果则视为收尾补写，状态不动。
 6. 判完成前先等文件安静 6 秒，避免「中间那条像正式回复的消息」让绿勾闪一下又变回问号。

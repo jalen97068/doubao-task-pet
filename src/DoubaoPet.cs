@@ -1473,6 +1473,9 @@ namespace DoubaoPet
             public DateTime DoneWall = DateTime.MinValue;
             // 由豆包事件日志驱动的任务：以事件为准，不再让轨迹文件的语义改它的状态
             public bool EvtBound;
+            // 云电脑任务 / 前端重连的任务流（computer_type=cloud 或 resume_task）：
+            // 它和本机的会话目录没有关系，不能被别的对话轨迹「合并」，也不能按本地轨迹判完成
+            public bool Cloud;
             // 这个占位问号来自豆包的 session_start 事件（可信，可以等久一点）
             public bool FromEvent;
             // 事件点亮的时刻：用于和随后出现的真实会话合并，0=已经不是事件态
@@ -2569,6 +2572,8 @@ namespace DoubaoPet
             });
 
             bool changed = false;
+            // 启动后的第一次巡检：把「还在跑、但 start 早于本次启动」的云任务从当日日志里捞回来
+            if (_evtBoot && RestoreRunningCloudTasks()) changed = true;
             int n = files.Length < 2 ? files.Length : 2;
             for (int i = 0; i < n; i++)
             {
@@ -2604,6 +2609,87 @@ namespace DoubaoPet
                 }
             }
             _evtBoot = false;
+            return changed;
+        }
+
+        // 桌宠重启时，还在跑的云任务不会有新的 start 事件：它的 start 发生在启动之前，
+        // 早过了开机回看的 2 分钟窗口。这里在启动第一次巡检时把当日最新的前端日志从头看一遍：
+        // 某个对话「最后一次会话事件是云任务 / 重连任务流（resume_task）的 start、之后没有 end」，
+        // 就说明它还在跑，把问号补回来。本地对话不在此列（轨迹文件自己会点亮）。
+        bool RestoreRunningCloudTasks()
+        {
+            string dir = EventLogDir();
+            if (dir == null) return false;
+            string[] files;
+            try { files = Directory.GetFiles(dir, "saman_frontend_*.log"); }
+            catch { return false; }
+            if (files.Length == 0) return false;
+            string path = null;
+            DateTime newest = DateTime.MinValue;
+            for (int i = 0; i < files.Length; i++)
+            {
+                DateTime t;
+                try { t = File.GetLastWriteTime(files[i]); }
+                catch { continue; }
+                if (t > newest) { newest = t; path = files[i]; }
+            }
+            if (path == null) return false;
+
+            Dictionary<string, bool> running = new Dictionary<string, bool>();
+            Dictionary<string, DateTime> startedAt = new Dictionary<string, DateTime>();
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                {
+                    string ln;
+                    while ((ln = sr.ReadLine()) != null)
+                    {
+                        if (ln.IndexOf("on_message_session_", StringComparison.Ordinal) < 0) continue;
+                        bool isStart = ln.IndexOf("\"eventName\":\"on_message_session_start\"", StringComparison.Ordinal) >= 0;
+                        bool isEnd = ln.IndexOf("\"eventName\":\"on_message_session_end\"", StringComparison.Ordinal) >= 0;
+                        if (!isStart && !isEnd) continue;
+                        string c = JStr(ln, "conversation_id");
+                        if (c.Length == 0) continue;
+                        if (isStart)
+                        {
+                            bool remote = JStr(ln, "computer_type") == "cloud"
+                                || ln.IndexOf("\"chat_session_scene\":\"resume_task\"", StringComparison.Ordinal) >= 0;
+                            if (!remote) continue;
+                            running[c] = true;
+                            startedAt[c] = EventLineTime(ln);
+                        }
+                        else
+                        {
+                            running[c] = false;
+                        }
+                    }
+                }
+            }
+            catch { return false; }
+
+            bool changed = false;
+            foreach (KeyValuePair<string, bool> kv in running)
+            {
+                if (!kv.Value) continue;
+                DateTime t0;
+                startedAt.TryGetValue(kv.Key, out t0);
+                // 太久以前的 start 多半是当时结束事件丢了（豆包被关掉 / 崩了），别凭它补问号
+                if (t0 == DateTime.MinValue || (DateTime.Now - t0).TotalHours > 4.0) continue;
+                if (FindTask(kv.Key) != null) continue;
+                TaskItem et = new TaskItem();
+                et.Id = kv.Key;
+                et.CreateAt = _now;
+                et.PopAt = _now;
+                et.EvtBound = true;
+                et.Cloud = true;
+                et.EvtStartAt = _now;
+                et.EvtStartWall = t0;
+                _tasks.Add(et);
+                _sessState[kv.Key] = "run";
+                Evt("EVT_START_BOOT " + kv.Key);
+                changed = true;
+            }
             return changed;
         }
 
@@ -2708,9 +2794,16 @@ namespace DoubaoPet
             DateTime evtTime = EventLineTime(line);
 
             // 只读结束事件模式：本地有会话目录的对话由轨迹文件点亮问号，事件里的 start 不抢跑。
-            // 但普通问答、跑在云电脑上的办公任务本地根本没有会话目录，
+            // 但普通问答、跑在云电脑上的办公任务（computer_type=cloud）本地根本没有会动的会话目录，
             // 除了事件没有别的办法看见它，这类必须放行 start，否则桌宠对它们完全没反应。
-            if (endOnly && start && HasSessionDir(conv)) return false;
+            // 不能只看「目录在不在」：像「寻找需求」这种对话以前在本地跑过、留了个旧目录，
+            // 之后一直跑在云电脑上、目录永远不会再变 —— 按「有目录就丢 start」处理的话，
+            // 它的问号永远点不亮，键盘占位的那个问号还会在跑完之后赖着 5 分钟不走。
+            // 前端重连任务流（chat_session_scene=resume_task）同理，它也不带 computer_type。
+            string evtCtype = JStr(line, "computer_type");
+            bool remoteTask = evtCtype == "cloud"
+                || line.IndexOf("\"chat_session_scene\":\"resume_task\"", StringComparison.Ordinal) >= 0;
+            if (endOnly && start && !remoteTask && HasSessionDir(conv)) return false;
             // 刚启动时补历史：start 超过 2 分钟就不再点亮，免得给早跑完的对话留一个死问号
             if (endOnly && start && _evtBoot
                 && (evtTime == DateTime.MinValue || (DateTime.Now - evtTime).TotalSeconds > 120.0)) return false;
@@ -2735,6 +2828,7 @@ namespace DoubaoPet
                             et.EvtBound = true;
                             et.EvtStartAt = _now;
                             et.EvtStartWall = evtTime == DateTime.MinValue ? DateTime.Now : evtTime;
+                            et.Cloud = remoteTask;
                         }
                         Evt("EVT_START_REVIVE " + conv);
                         changed = true;
@@ -2742,6 +2836,7 @@ namespace DoubaoPet
                     else
                     {
                         et.EvtBound = true;
+                        if (remoteTask) et.Cloud = true;
                     }
                 }
                 else
@@ -2752,6 +2847,7 @@ namespace DoubaoPet
                     et.CreateAt = _now;
                     et.PopAt = _now;
                     et.EvtBound = true;
+                    et.Cloud = remoteTask;
                     et.EvtStartAt = _now - lag;
                     et.EvtStartWall = evtTime == DateTime.MinValue ? DateTime.Now : evtTime;
                     _tasks.Add(et);
@@ -2965,6 +3061,7 @@ namespace DoubaoPet
             {
                 TaskItem t = _tasks[i];
                 if (!t.EvtBound || t.Done || t.EvtStartAt <= 0) continue;
+                if (t.Cloud) continue;   // 云任务和本机会话目录无关，不能被别的轨迹合并
                 if (t.Id == sid) continue;
                 if (_now - t.EvtStartAt > 120.0) continue;
                 // 会话目录必须是在这次发送之后才出现的，避免启动时把老会话抢过来
