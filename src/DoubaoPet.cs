@@ -2783,6 +2783,26 @@ namespace DoubaoPet
                 return false;
             }
 
+            // 用户按下回车时，键盘钩子会先亮一个占位问号（__doubao_send__）。豆包紧接着会在日志里记下
+            // 这条消息的提交路由（input_submit_route：发去哪个对话、怎么发的）。
+            // 如果那个对话本来就在跑（消息排进正在运行的任务 / 直接插进云任务），豆包不会再发新的
+            // on_message_session_start，占位问号就没人认领 —— 等原来那个任务结束，它就变成唯一剩下的
+            // 问号，还要赖到超时（最长 5 分钟）。这种占位是多余的（那个对话的问号本来就亮着），直接撤掉。
+            if (!start && !end && _pendingUntil > 0
+                && line.IndexOf("\"eventName\":\"input_submit_route\"", StringComparison.Ordinal) >= 0)
+            {
+                string sc = JStr(line, "conversation_id");
+                TaskItem st = sc.Length > 0 ? FindTask(sc) : null;
+                if (st != null && !st.Done && FindTask(PendingId) != null)
+                {
+                    Evt("SEND_DUP " + sc + " route=" + JStr(line, "route"));
+                    RemoveTask(PendingId, true);
+                    _pendingUntil = -1.0;
+                    _pendingSince = -1.0;
+                    return true;
+                }
+            }
+
             if (!start && !end) return false;
             if (!EventTimeRecent(line)) return false;
 
