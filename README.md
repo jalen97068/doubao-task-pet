@@ -73,7 +73,7 @@
 
 ## 快速开始
 
-1. 打开 [Releases](https://github.com/jalen97068/doubao-task-pet/releases/latest)，下载 `DoubaoTaskPet-v1.0.8.zip`。
+1. 打开 [Releases](https://github.com/jalen97068/doubao-task-pet/releases/latest)，下载 `DoubaoTaskPet-v1.0.9.zip`。
 2. 解压，双击 `DoubaoPet.exe`。
 3. 第一次运行会出现在主屏右下角；拖动摆到你喜欢的位置。
 
@@ -101,6 +101,7 @@
 4. 只有轨迹里**追加了新的用户消息**，才把 `✓` 翻回 `?`。定时任务跑完后的工具结果、报告落盘只是补写，不算新一轮——桌宠会记下每个对话判完成时的文件长度（`donebase.txt`），只认比它更新的用户消息。
 5. 长任务跑完一条正式回复后常会自己继续调工具（几十步）。如果追加内容里出现**新的助手工具调用**，说明这一轮还在跑，会立刻重新点亮 `?`；只追加 `role:"tool"` 的结果则视为收尾补写，状态不动。
 6. 判完成前先等文件安静 6 秒，避免「中间那条像正式回复的消息」让绿勾闪一下又变回问号。
+7. 多智能体对话（主 Agent 把活交给 Organizer / 子 Agent）里，主 Agent 说完「已交给子 Agent…」就会先发一条结束事件，这时子 Agent 其实还在后台跑。桌宠收到结束事件会先看：会话目录 `agents\` 下有没有 `o_`（Organizer）/ `s_`（子 Agent）目录，且任务公告板 `board.md` 还有「进行中」的任务（最近 3 分钟刷新过）或前端日志最近 2 分钟还有子 Agent 的动静。有就先把 `?` 挂着（日志 `EVT_END_HOLD`），等子 Agent 真正收工再翻 `✓`（`EVT_SUB_DONE`）；单智能体对话不受影响。
 
 这样不会出现旧版那种「豆包还在想，问号先没了」或者「最后写的是工具结果，永远不变绿」的问题。
 

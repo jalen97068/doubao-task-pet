@@ -1160,6 +1160,11 @@ namespace DoubaoPet
         readonly Dictionary<string, double> _evtEndGuard = new Dictionary<string, double>();
         // 已经处理过/点掉过的结束事件水位：重启时不再把旧事件补成新的对勾
         readonly Dictionary<string, DateTime> _seenEnd = new Dictionary<string, DateTime>();
+        // 对话 id -> 最近一次在前端日志里看到它 Organizer / 子 Agent 的动静（取日志行自带的时间）。
+        // 多智能体对话主会话结束后子 Agent 还在刷日志，靠它判断「子 Agent 还在跑」
+        readonly Dictionary<string, DateTime> _subAct = new Dictionary<string, DateTime>();
+        // 哪些会话是多智能体会话（agents\ 下有 o_ / s_ 目录），RebuildSessionCache 时顺手记下
+        readonly HashSet<string> _multiSess = new HashSet<string>();
         // 这个对话上一次「判定跑完」时的轨迹文件长度。
         // 定时任务这种对话跑完后还会继续补写工具结果、报告落盘，末行不是正式回复，
         // 光看「末行不是助手回复」会把它又当成在跑；有这条基线就只认真正的用户新消息。
@@ -1482,6 +1487,9 @@ namespace DoubaoPet
             public double EvtStartAt;
             // 事件发生的墙上时间（取自日志行），用来判断会话目录是不是这之后才出现的
             public DateTime EvtStartWall = DateTime.MinValue;
+            // 主会话这一轮已经发了结束事件，但它的 Organizer / 子 Agent 还在后台跑：
+            // 问号先留着（不翻 ✓，也不让 AUTO_ACK 收走），等子 Agent 真的停下来再收尾
+            public bool SubWait;
         }
 
         readonly List<TaskItem> _tasks = new List<TaskItem>();
@@ -2217,20 +2225,26 @@ namespace DoubaoPet
             try
             {
                 _tjCache.Clear();
+                _multiSess.Clear();
                 foreach (string dir in Directory.GetDirectories(root))
                 {
                     string agents = Path.Combine(dir, "agents");
                     if (!Directory.Exists(agents)) continue;
+                    string dirName = Path.GetFileName(dir);
                     string best = null;
                     DateTime bt = DateTime.MinValue;
                     foreach (string a in Directory.GetDirectories(agents))
                     {
+                        // 多智能体对话：除了主 Agent（m_ 开头），还有 Organizer（o_）/ 子 Agent（s_）目录
+                        string an = Path.GetFileName(a);
+                        if (an.StartsWith("o_", StringComparison.OrdinalIgnoreCase)
+                            || an.StartsWith("s_", StringComparison.OrdinalIgnoreCase)) _multiSess.Add(dirName);
                         string tj = Path.Combine(a, "system", "trajectory.jsonl");
                         if (!File.Exists(tj)) continue;
                         DateTime t = File.GetLastWriteTime(tj);
                         if (t > bt) { bt = t; best = tj; }
                     }
-                    if (best != null) _tjCache[Path.GetFileName(dir)] = best;
+                    if (best != null) _tjCache[dirName] = best;
                 }
             }
             catch { }
@@ -2312,6 +2326,27 @@ namespace DoubaoPet
                 if (t != null && t.EvtBound)
                 {
                     _sessSize[sid] = size;
+                    continue;
+                }
+
+                // 多智能体对话：主 Agent 交棒就收了尾，但子 Agent 还在跑（看板还有“进行中”、
+                // 前端日志里还有子 Agent 的动静）。桌宠这边可能还没有它的问号（重启过、或上一轮被
+                // 误判收掉了）——把问号补回来并挂起（SubWait），等子 Agent 停下来再翻 ✓。
+                if (t == null && _multiSess.Contains(sid) && SubagentAlive(sid))
+                {
+                    MarkRunning(sid, null);
+                    TaskItem su = FindTask(sid);
+                    if (su != null)
+                    {
+                        su.EvtBound = true;
+                        su.SubWait = true;
+                        su.BindSize = size;
+                        su.BindMt = mt;
+                    }
+                    _sessState[sid] = "run";
+                    _sessSize[sid] = size;
+                    Evt("SUB_REVIVE " + sid);
+                    changed = true;
                     continue;
                 }
 
@@ -2418,10 +2453,23 @@ namespace DoubaoPet
                         // 紧接着又继续调工具；不给它冷静 6 秒，头顶的绿勾会一闪一闪。
                         if (size > t.BindSize + 4 && mt > t.BindMt && age >= 6.0)
                         {
-                            MarkDone(sid, null);
-                            t.DoneSize = size;
-                            _sessState[sid] = "done";
-                            changed = true;
+                            if (SubagentAlive(sid))
+                            {
+                                // 末行像是说完了，但子 Agent 还在跑：挂起等它，不当完成
+                                t.SubWait = true;
+                                t.EvtBound = true;
+                                t.EvtStartAt = 0;
+                                _sessState[sid] = "run";
+                                Evt("SUB_HOLD " + sid);
+                                changed = true;
+                            }
+                            else
+                            {
+                                MarkDone(sid, null);
+                                t.DoneSize = size;
+                                _sessState[sid] = "done";
+                                changed = true;
+                            }
                         }
                     }
                     else if (t == null && st == null && age <= 900.0)
@@ -2507,6 +2555,26 @@ namespace DoubaoPet
             {
                 _pendingUntil = -1.0;
                 _pendingSince = -1.0;
+            }
+
+            // 挂起等子 Agent 的问号（SubWait）：主会话说完了，但 Organizer / 子 Agent 还在跑。
+            // 子 Agent 真的停下来之后（看板不再“进行中”、前端日志也没有子 Agent 动静），才翻成 ✓。
+            for (int i = _tasks.Count - 1; i >= 0; i--)
+            {
+                TaskItem w = _tasks[i];
+                if (w.Done || !w.SubWait) continue;
+                if (SubagentAlive(w.Id)) continue;
+                w.SubWait = false;
+                MarkDone(w.Id, null);
+                TaskItem wd = FindTask(w.Id);
+                if (wd != null)
+                {
+                    long wsz = SessionLen(wd.Id);
+                    wd.DoneSize = wsz > 0 ? wsz : long.MaxValue;
+                }
+                _sessState[w.Id] = "done";
+                Evt("EVT_SUB_DONE " + w.Id);
+                changed = true;
             }
 
             // 会话轨迹一小时没动过、又没有结束事件的问号：多半是那一轮被中断、结束事件丢了，
@@ -2723,12 +2791,79 @@ namespace DoubaoPet
                     string ln = lines[i].TrimEnd('\r');
                     if (ln.Length == 0) continue;
                     CacheConvInfo(ln);
+                    NoteSubAgentActivity(ln);
                     if (HandleEventLine(ln, endOnly)) changed = true;
                 }
             }
             catch { }
             finally { if (fs != null) fs.Close(); }
             return changed;
+        }
+
+        // 子 Agent（Organizer / sub_agent）干活时前端日志刷得很密：multi_env_*、agent_sandbox_toolcall_exec、
+        // cua_agent_tool_call_delivery 等，都带 conversation_id（或 conversationId）。
+        // 记下每个对话最后一次有子 Agent 动静的时间（取日志行自己的时间戳，启动回读旧行不算数）。
+        void NoteSubAgentActivity(string line)
+        {
+            if (line.IndexOf("sub_agent", StringComparison.Ordinal) < 0
+                && line.IndexOf("\"agent_type\":\"organizer\"", StringComparison.Ordinal) < 0
+                && line.IndexOf("\"agentId\":\"s_", StringComparison.Ordinal) < 0
+                && line.IndexOf("\"agentId\":\"o_", StringComparison.Ordinal) < 0) return;
+            string conv = JStr(line, "conversation_id");
+            if (conv.Length == 0) conv = JStr(line, "conversationId");
+            if (conv.Length == 0) return;
+            DateTime t = EventLineTime(line);
+            if (t == DateTime.MinValue) t = DateTime.Now;
+            _subAct[conv] = t;
+            if (_subAct.Count > 300) _subAct.Clear();
+        }
+
+        // 这个对话的子 Agent 还在干活吗？多智能体对话里，主 Agent 交棒后会先发一条
+        // on_message_session_end（“这一轮说完了”），但 Organizer / 子 Agent 其实还在后台跑。
+        // 判断依据（只要有一条成立就算还在跑）：
+        //   0) 前提：会话目录 agents\ 下除了主 Agent（m_ 开头）还有 o_（Organizer）/ s_（子 Agent）目录；
+        //   1) 前端日志里最近 2 分钟还有这个对话的子 Agent 事件；
+        //   2) board.md（任务公告板）里还有“进行中”的任务，且最近 3 分钟还在刷新（心跳约每分钟一次）。
+        // 单智能体对话（只有 m_ 目录）永远返回 false，不影响原来的逻辑。
+        bool SubagentAlive(string sid)
+        {
+            if (string.IsNullOrEmpty(sid)) return false;
+            string root = SessionRootPath();
+            if (root == null) return false;
+            try
+            {
+                string dir = Path.Combine(root, sid);
+                string agents = Path.Combine(dir, "agents");
+                if (!Directory.Exists(agents)) return false;
+                bool sub = false;
+                foreach (string a in Directory.GetDirectories(agents))
+                {
+                    string nm = Path.GetFileName(a);
+                    if (nm.StartsWith("o_", StringComparison.OrdinalIgnoreCase)
+                        || nm.StartsWith("s_", StringComparison.OrdinalIgnoreCase)) { sub = true; break; }
+                }
+                if (!sub) return false;
+
+                DateTime act;
+                if (_subAct.TryGetValue(sid, out act) && (DateTime.Now - act).TotalSeconds <= 120.0) return true;
+
+                string board = Path.Combine(dir, "board.md");
+                if (!File.Exists(board)) return false;
+                if ((DateTime.Now - File.GetLastWriteTime(board)).TotalSeconds > 180.0) return false;
+                string txt = File.ReadAllText(board, Encoding.UTF8);
+                string[] rows = txt.Split('\n');
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    string rr = rows[i].Trim();
+                    if (rr.Length == 0 || rr[0] != '|') continue;
+                    string[] cells = rr.Split('|');
+                    if (cells.Length < 6) continue;
+                    // | 任务ID | 标题 | Organizer | 开始时间 | 状态 | 进度 | ... |
+                    if (cells[5].Trim().IndexOf("进行中", StringComparison.Ordinal) >= 0) return true;
+                }
+                return false;
+            }
+            catch { return false; }
         }
 
         static string JStr(string s, string key)
@@ -2833,8 +2968,9 @@ namespace DoubaoPet
             if (_evtBoot && evtTime != DateTime.MinValue && (DateTime.Now - evtTime).TotalSeconds > bootWin) return false;
             if (start)
             {
-                // 新一轮开始：上一轮映射到会话 id 的别名作废
+                // 新一轮开始：上一轮映射到会话 id 的别名作废；上一轮的“等子 Agent”挂起也清零
                 _evtAlias.Remove(conv);
+                _subAct.Remove(conv);
                 TaskItem et = FindTask(conv);
                 if (et != null)
                 {
@@ -2849,6 +2985,7 @@ namespace DoubaoPet
                             et.EvtStartAt = _now;
                             et.EvtStartWall = evtTime == DateTime.MinValue ? DateTime.Now : evtTime;
                             et.Cloud = remoteTask;
+                            et.SubWait = false;
                         }
                         Evt("EVT_START_REVIVE " + conv);
                         changed = true;
@@ -2857,6 +2994,7 @@ namespace DoubaoPet
                     {
                         et.EvtBound = true;
                         if (remoteTask) et.Cloud = true;
+                        et.SubWait = false;
                     }
                 }
                 else
@@ -2973,28 +3111,65 @@ namespace DoubaoPet
                 }
                 if (!t.Done)
                 {
-                    MarkDone(t.Id, null);
-                    long sz = SessionLen(t.Id);
-                    t.DoneSize = sz > 0 ? sz : (_sessSize.ContainsKey(t.Id) && _sessSize[t.Id] > 0 ? _sessSize[t.Id] : long.MaxValue);
+                    // 多智能体对话：主 Agent 这一轮说完了（“已交给子 Agent 去做…”），但 Organizer / 子 Agent
+                    // 还在后台跑（看板还在刷新、前端日志里还有子 Agent 的动静）。这时不能把问号翻成 ✓
+                    // （翻了还会被 AUTO_ACK 顺手收走）—— 先挂着（SubWait），等子 Agent 真的停下来，
+                    // 由 FollowTick 的看护收尾。
+                    if (SubagentAlive(t.Id))
+                    {
+                        t.SubWait = true;
+                        t.EvtBound = true;
+                        t.EvtStartAt = 0;
+                        _sessState[conv] = "run";
+                        _sessState[t.Id] = "run";
+                        Evt("EVT_END_HOLD " + t.Id + " (" + conv + ")");
+                        changed = true;
+                    }
+                    else
+                    {
+                        MarkDone(t.Id, null);
+                        long sz = SessionLen(t.Id);
+                        t.DoneSize = sz > 0 ? sz : (_sessSize.ContainsKey(t.Id) && _sessSize[t.Id] > 0 ? _sessSize[t.Id] : long.MaxValue);
+                        if (!endOnly)
+                        {
+                            t.EvtBound = true;
+                            t.EvtStartAt = 0;
+                        }
+                        Evt("EVT_END " + t.Id + " (" + conv + ")");
+                        _sessState[conv] = "done";
+                        _sessState[t.Id] = "done";
+                        changed = true;
+                    }
+                }
+                else
+                {
                     if (!endOnly)
                     {
                         t.EvtBound = true;
-                        t.EvtStartAt = 0;
                     }
-                    Evt("EVT_END " + t.Id + " (" + conv + ")");
-                    changed = true;
+                    _sessState[conv] = "done";
+                    _sessState[t.Id] = "done";
                 }
-                else if (!endOnly)
-                {
-                    t.EvtBound = true;
-                }
-                _sessState[conv] = "done";
-                _sessState[t.Id] = "done";
             }
             else
             {
                 if (endOnly)
                 {
+                    if (SubagentAlive(conv))
+                    {
+                        // 没登记过这个对话（比如桌宠重启过），但它的子 Agent 还在跑：亮问号并挂起
+                        MarkRunning(conv, null);
+                        TaskItem h = FindTask(conv);
+                        if (h != null)
+                        {
+                            h.EvtBound = true;
+                            h.SubWait = true;
+                            h.EvtStartAt = 0;
+                        }
+                        _sessState[conv] = "run";
+                        Evt("EVT_END_HOLD_NEW " + conv);
+                        return true;
+                    }
                     // 桌宠没登记过这个对话（程序刚启动、或普通问答/云电脑任务没有会话目录）：
                     // 直接补一个未读对勾，之后靠「点开对话」或手点来收。
                     MarkDone(conv, null);
